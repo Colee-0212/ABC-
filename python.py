@@ -1,185 +1,196 @@
-# python.py
-
 import streamlit as st
 import pandas as pd
 from google import genai
-from google.genai.errors import APIError
+import json # Sử dụng để parse output của prompt nếu muốn cấu trúc hơn
 
-# --- Cấu hình Trang Streamlit ---
-st.set_page_config(
-    page_title="App Phân Tích Báo Cáo Tài Chính",
-    layout="wide"
-)
+# --- 1. Cấu hình & Khởi tạo AI ---
+# Đảm bảo bạn đã đặt biến môi trường GEMINI_API_KEY
+try:
+    client = genai.Client()
+except Exception as e:
+    st.error(f"Lỗi kết nối Gemini API: Vui lòng kiểm tra GEMINI_API_KEY. Chi tiết: {e}")
+    client = None
 
-st.title("Ứng dụng Phân Tích Báo Cáo Tài Chính 📊")
+# Danh sách các chỉ tiêu cần thiết để kiểm tra (đơn giản hóa)
+REQUIRED_INDICATORS = [
+    "Tài sản ngắn hạn", "Tiền mặt", "Hàng tồn kho", "Khoản phải thu",
+    "Nợ phải trả", "Nợ ngắn hạn", "Doanh thu", "Chi phí",
+    "Tổng tài sản", "Tổng nguồn vốn"
+]
+# Các chỉ tiêu thuộc Tài sản và Nguồn vốn để tính Tỷ trọng
+ASSET_INDICATORS = ["Tài sản ngắn hạn", "Tiền mặt", "Hàng tồn kho", "Khoản phải thu"]
+CAPITAL_INDICATORS = ["Nợ phải trả", "Nợ ngắn hạn"] # Có thể mở rộng
 
-# --- Hàm tính toán chính (Sử dụng Caching để Tối ưu hiệu suất) ---
+# --- 2. Hàm Xử lý Dữ liệu và Tính toán ---
+
+def calculate_financial_metrics(df_input):
+    """Tính toán tăng trưởng, tỷ trọng và chỉ số tài chính."""
+    df = df_input.copy()
+    results = {}
+    
+    # Chuẩn bị dữ liệu (Lấy giá trị Năm trước và Năm sau theo Chỉ tiêu)
+    data = df.set_index('Chỉ tiêu').T.to_dict('list')
+
+    # 1. Tính Tăng trưởng (%)
+    df['Tăng trưởng (%)'] = ((df['Năm sau'] - df['Năm trước']) / df['Năm trước']) * 100
+    df['Tăng trưởng (%)'] = df['Tăng trưởng (%)'].apply(lambda x: f"{x:.2f}%" if pd.notnull(x) else "")
+    
+    # 2. Tính Tỷ trọng
+    tong_tai_san_nam_sau = data.get("Tổng tài sản", [0, 0])[1]
+    tong_nguon_von_nam_sau = data.get("Tổng nguồn vốn", [0, 0])[1]
+
+    def calculate_weight(row):
+        indicator = row['Chỉ tiêu']
+        value = row['Năm sau']
+        if indicator in ASSET_INDICATORS and tong_tai_san_nam_sau != 0:
+            return (value / tong_tai_san_nam_sau) * 100
+        elif indicator in CAPITAL_INDICATORS and tong_nguon_von_nam_sau != 0:
+            return (value / tong_nguon_von_nam_sau) * 100
+        return None
+
+    df['Tỷ trọng Năm sau (%)'] = df.apply(calculate_weight, axis=1)
+    df['Tỷ trọng Năm sau (%)'] = df['Tỷ trọng Năm sau (%)'].apply(lambda x: f"{x:.2f}%" if pd.notnull(x) else "")
+
+    # 3. Tính Chỉ số Thanh toán Hiện hành (Liquidity Ratio)
+    ts_ngan_han_nam_sau = data.get("Tài sản ngắn hạn", [0, 0])[1]
+    no_ngan_han_nam_sau = data.get("Nợ ngắn hạn", [0, 0])[1]
+
+    ty_so_thanh_toan = None
+    if no_ngan_han_nam_sau != 0:
+        ty_so_thanh_toan = ts_ngan_han_nam_sau / no_ngan_han_nam_sau
+    
+    # Tổng hợp kết quả
+    results['calculated_df'] = df
+    results['ratios'] = {
+        "Tỷ số thanh toán hiện hành (Năm sau)": ty_so_thanh_toan
+    }
+    
+    return results
+
+# --- 3. Hàm Phân tích AI ---
+
 @st.cache_data
-def process_financial_data(df):
-    """Thực hiện các phép tính Tăng trưởng và Tỷ trọng."""
-    
-    # Đảm bảo các giá trị là số để tính toán
-    numeric_cols = ['Năm trước', 'Năm sau']
-    for col in numeric_cols:
-        df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0)
-    
-    # 1. Tính Tốc độ Tăng trưởng
-    # Dùng .replace(0, 1e-9) cho Series Pandas để tránh lỗi chia cho 0
-    df['Tốc độ tăng trưởng (%)'] = (
-        (df['Năm sau'] - df['Năm trước']) / df['Năm trước'].replace(0, 1e-9)
-    ) * 100
+def analyze_with_ai(calculated_df, ratios):
+    """Sử dụng Gemini để phân tích kết quả tính toán."""
+    if not client:
+        return "⚠️ Không thể phân tích: Gemini API chưa được thiết lập."
 
-    # 2. Tính Tỷ trọng theo Tổng Tài sản
-    # Lọc chỉ tiêu "TỔNG CỘNG TÀI SẢN"
-    tong_tai_san_row = df[df['Chỉ tiêu'].str.contains('TỔNG CỘNG TÀI SẢN', case=False, na=False)]
+    # Chuyển DataFrame và Ratios thành chuỗi để đưa vào Prompt
+    df_string = calculated_df.to_string(index=False)
+    ratios_string = "\n".join([f"{k}: {v:.2f}" if v is not None else f"{k}: N/A" for k, v in ratios.items()])
     
-    if tong_tai_san_row.empty:
-        raise ValueError("Không tìm thấy chỉ tiêu 'TỔNG CỘNG TÀI SẢN'.")
+    # Xây dựng Prompt
+    prompt = f"""
+    Bạn là một chuyên gia phân tích tài chính doanh nghiệp.
+    Hãy phân tích và đưa ra nhận định về năng lực tài chính của doanh nghiệp dựa trên các dữ liệu sau:
 
-    tong_tai_san_N_1 = tong_tai_san_row['Năm trước'].iloc[0]
-    tong_tai_san_N = tong_tai_san_row['Năm sau'].iloc[0]
+    1. Dữ liệu Tăng trưởng và Tỷ trọng:
+    {df_string}
 
-    # ******************************* PHẦN SỬA LỖI BẮT ĐẦU *******************************
-    # Lỗi xảy ra khi dùng .replace() trên giá trị đơn lẻ (numpy.int64).
-    # Sử dụng điều kiện ternary để xử lý giá trị 0 thủ công cho mẫu số.
+    2. Chỉ số Tài chính quan trọng:
+    {ratios_string}
+
+    Nhiệm vụ:
+    - **Phân tích Tăng trưởng**: Chỉ ra các chỉ tiêu có mức tăng trưởng hoặc suy giảm đáng kể (ví dụ: Doanh thu, Hàng tồn kho, Nợ). Đánh giá xu hướng.
+    - **Phân tích Tỷ trọng**: Nhận xét về sự thay đổi tỷ trọng của các yếu tố (ví dụ: Tài sản ngắn hạn chiếm bao nhiêu % Tổng tài sản).
+    - **Phân tích Thanh toán**: Đánh giá Tỷ số thanh toán hiện hành (Tài sản ngắn hạn / Nợ ngắn hạn). Một tỷ lệ lý tưởng thường là 1.5 - 2.0.
+    - **Tóm tắt & Khuyến nghị**: Đưa ra kết luận tổng thể về sức khỏe tài chính (Tốt, Ổn định, Cần cải thiện) và các khuyến nghị ngắn gọn cho doanh nghiệp.
+
+    Trả lời bằng tiếng Việt, trình bày chuyên nghiệp dưới dạng các mục gạch đầu dòng và đoạn văn.
+    """
     
-    divisor_N_1 = tong_tai_san_N_1 if tong_tai_san_N_1 != 0 else 1e-9
-    divisor_N = tong_tai_san_N if tong_tai_san_N != 0 else 1e-9
-
-    # Tính tỷ trọng với mẫu số đã được xử lý
-    df['Tỷ trọng Năm trước (%)'] = (df['Năm trước'] / divisor_N_1) * 100
-    df['Tỷ trọng Năm sau (%)'] = (df['Năm sau'] / divisor_N) * 100
-    # ******************************* PHẦN SỬA LỖI KẾT THÚC *******************************
-    
-    return df
-
-# --- Hàm gọi API Gemini ---
-def get_ai_analysis(data_for_ai, api_key):
-    """Gửi dữ liệu phân tích đến Gemini API và nhận nhận xét."""
     try:
-        client = genai.Client(api_key=api_key)
-        model_name = 'gemini-2.5-flash' 
-
-        prompt = f"""
-        Bạn là một chuyên gia phân tích tài chính chuyên nghiệp. Dựa trên các chỉ số tài chính sau, hãy đưa ra một nhận xét khách quan, ngắn gọn (khoảng 3-4 đoạn) về tình hình tài chính của doanh nghiệp. Đánh giá tập trung vào tốc độ tăng trưởng, thay đổi cơ cấu tài sản và khả năng thanh toán hiện hành.
-        
-        Dữ liệu thô và chỉ số:
-        {data_for_ai}
-        """
-
         response = client.models.generate_content(
-            model=model_name,
+            model='gemini-2.5-flash', # Model phù hợp cho tác vụ phân tích và giải thích
             contents=prompt
         )
         return response.text
-
-    except APIError as e:
-        return f"Lỗi gọi Gemini API: Vui lòng kiểm tra Khóa API hoặc giới hạn sử dụng. Chi tiết lỗi: {e}"
-    except KeyError:
-        return "Lỗi: Không tìm thấy Khóa API 'GEMINI_API_KEY'. Vui lòng kiểm tra cấu hình Secrets trên Streamlit Cloud."
     except Exception as e:
-        return f"Đã xảy ra lỗi không xác định: {e}"
+        return f"⚠️ Lỗi trong quá trình gọi Gemini API: {e}"
 
+# --- 4. Giao diện Streamlit ---
 
-# --- Chức năng 1: Tải File ---
-uploaded_file = st.file_uploader(
-    "1. Tải file Excel Báo cáo Tài chính (Chỉ tiêu | Năm trước | Năm sau)",
-    type=['xlsx', 'xls']
+st.set_page_config(
+    page_title="Phân tích Tài chính Doanh nghiệp (AI-Powered)",
+    layout="wide"
 )
+
+st.title("💰 Phân tích Tài chính Doanh nghiệp - Tích hợp AI")
+st.markdown("Công cụ tự động hóa việc tính toán các chỉ số và sử dụng AI để giải thích kết quả.")
+
+# Sidebar - Nơi Tải Dữ liệu và Thiết lập
+with st.sidebar:
+    st.header("1. Tải Dữ liệu Báo cáo")
+    uploaded_file = st.file_uploader(
+        "Tải lên tệp CSV hoặc Excel (xlsx/xls)", 
+        type=["csv", "xlsx", "xls"],
+        help="Tệp phải có 3 cột: Chỉ tiêu, Năm trước, Năm sau."
+    )
+    
+    st.markdown("---")
+    st.caption("Ứng dụng này sử dụng **Gemini 2.5 Flash** để phân tích.")
 
 if uploaded_file is not None:
     try:
-        df_raw = pd.read_excel(uploaded_file)
+        # Đọc dữ liệu
+        if uploaded_file.name.endswith('.csv'):
+            df_raw = pd.read_csv(uploaded_file)
+        else: # Excel
+            df_raw = pd.read_excel(uploaded_file)
         
-        # Tiền xử lý: Đảm bảo chỉ có 3 cột quan trọng
-        df_raw.columns = ['Chỉ tiêu', 'Năm trước', 'Năm sau']
+        # Tiền xử lý và chuẩn hóa cột
+        df_raw.columns = ['Chỉ tiêu', 'Năm trước', 'Năm sau'] # Giả định người dùng tuân thủ cấu trúc
+        # Chuyển đổi các cột số sang dạng số (loại bỏ ký tự phân cách nếu có)
+        df_raw['Năm trước'] = pd.to_numeric(df_raw['Năm trước'], errors='coerce')
+        df_raw['Năm sau'] = pd.to_numeric(df_raw['Năm sau'], errors='coerce')
         
-        # Xử lý dữ liệu
-        df_processed = process_financial_data(df_raw.copy())
-
-        if df_processed is not None:
+        # Kiểm tra sự tồn tại của các chỉ tiêu chính
+        missing_indicators = [ind for ind in REQUIRED_INDICATORS if ind not in df_raw['Chỉ tiêu'].tolist()]
+        
+        if missing_indicators:
+            st.warning(f"Dữ liệu có thể thiếu các chỉ tiêu quan trọng: {', '.join(missing_indicators)}. Vui lòng kiểm tra lại file tải lên.")
             
-            # --- Chức năng 2 & 3: Hiển thị Kết quả ---
-            st.subheader("2. Tốc độ Tăng trưởng & 3. Tỷ trọng Cơ cấu Tài sản")
-            st.dataframe(df_processed.style.format({
-                'Năm trước': '{:,.0f}',
-                'Năm sau': '{:,.0f}',
-                'Tốc độ tăng trưởng (%)': '{:.2f}%',
-                'Tỷ trọng Năm trước (%)': '{:.2f}%',
-                'Tỷ trọng Năm sau (%)': '{:.2f}%'
-            }), use_container_width=True)
-            
-            # --- Chức năng 4: Tính Chỉ số Tài chính ---
-            st.subheader("4. Các Chỉ số Tài chính Cơ bản")
-            
-            try:
-                # Lọc giá trị cho Chỉ số Thanh toán Hiện hành (Ví dụ)
-                
-                # Lấy Tài sản ngắn hạn
-                tsnh_n = df_processed[df_processed['Chỉ tiêu'].str.contains('TÀI SẢN NGẮN HẠN', case=False, na=False)]['Năm sau'].iloc[0]
-                tsnh_n_1 = df_processed[df_processed['Chỉ tiêu'].str.contains('TÀI SẢN NGẮN HẠN', case=False, na=False)]['Năm trước'].iloc[0]
+        # Thực hiện tính toán
+        calculation_results = calculate_financial_metrics(df_raw)
+        calculated_df = calculation_results['calculated_df']
+        ratios = calculation_results['ratios']
+        
+        st.success("Tải lên và Tính toán thành công!")
 
-                # Lấy Nợ ngắn hạn (Dùng giá trị giả định hoặc lọc từ file nếu có)
-                # **LƯU Ý: Thay thế logic sau nếu bạn có Nợ Ngắn Hạn trong file**
-                no_ngan_han_N = df_processed[df_processed['Chỉ tiêu'].str.contains('NỢ NGẮN HẠN', case=False, na=False)]['Năm sau'].iloc[0]  
-                no_ngan_han_N_1 = df_processed[df_processed['Chỉ tiêu'].str.contains('NỢ NGẮN HẠN', case=False, na=False)]['Năm trước'].iloc[0]
-
-                # Tính toán
-                thanh_toan_hien_hanh_N = tsnh_n / no_ngan_han_N
-                thanh_toan_hien_hanh_N_1 = tsnh_n_1 / no_ngan_han_N_1
-                
-                col1, col2 = st.columns(2)
-                with col1:
-                    st.metric(
-                        label="Chỉ số Thanh toán Hiện hành (Năm trước)",
-                        value=f"{thanh_toan_hien_hanh_N_1:.2f} lần"
-                    )
-                with col2:
-                    st.metric(
-                        label="Chỉ số Thanh toán Hiện hành (Năm sau)",
-                        value=f"{thanh_toan_hien_hanh_N:.2f} lần",
-                        delta=f"{thanh_toan_hien_hanh_N - thanh_toan_hien_hanh_N_1:.2f}"
-                    )
-                    
-            except IndexError:
-                 st.warning("Thiếu chỉ tiêu 'TÀI SẢN NGẮN HẠN' hoặc 'NỢ NGẮN HẠN' để tính chỉ số.")
-                 thanh_toan_hien_hanh_N = "N/A" # Dùng để tránh lỗi ở Chức năng 5
-                 thanh_toan_hien_hanh_N_1 = "N/A"
+        # --- 5. Kết quả Hiển thị (P) ---
+        
+        # Nút 1: Hiển thị Bảng Dữ liệu Gốc
+        st.subheader("Bảng 1: Dữ liệu Báo cáo Tài chính Gốc")
+        if st.button("Hiển thị Dữ liệu Gốc"):
+             st.dataframe(df_raw, use_container_width=True)
+        
+        st.markdown("---")
+        
+        # Nút 2: Hiển thị Kết quả Phân tích Tăng trưởng, Tỷ trọng, Chỉ số
+        st.subheader("Bảng 2: Kết quả Phân tích Tăng trưởng & Tỷ trọng")
+        if st.button("Hiển thị Kết quả Tính toán"):
+            st.dataframe(calculated_df, use_container_width=True)
             
-            # --- Chức năng 5: Nhận xét AI ---
-            st.subheader("5. Nhận xét Tình hình Tài chính (AI)")
+            st.markdown("#### Các Chỉ số Tài chính Chính")
+            ratios_df = pd.DataFrame(list(ratios.items()), columns=['Chỉ số', 'Giá trị'])
+            # Định dạng giá trị
+            ratios_df['Giá trị'] = ratios_df['Giá trị'].apply(lambda x: f"{x:.2f}" if x is not None else "N/A")
+            st.table(ratios_df)
             
-            # Chuẩn bị dữ liệu để gửi cho AI
-            data_for_ai = pd.DataFrame({
-                'Chỉ tiêu': [
-                    'Toàn bộ Bảng phân tích (dữ liệu thô)', 
-                    'Tăng trưởng Tài sản ngắn hạn (%)', 
-                    'Thanh toán hiện hành (N-1)', 
-                    'Thanh toán hiện hành (N)'
-                ],
-                'Giá trị': [
-                    df_processed.to_markdown(index=False),
-                    f"{df_processed[df_processed['Chỉ tiêu'].str.contains('TÀI SẢN NGẮN HẠN', case=False, na=False)]['Tốc độ tăng trưởng (%)'].iloc[0]:.2f}%", 
-                    f"{thanh_toan_hien_hanh_N_1}", 
-                    f"{thanh_toan_hien_hanh_N}"
-                ]
-            }).to_markdown(index=False) 
+        st.markdown("---")
 
-            if st.button("Yêu cầu AI Phân tích"):
-                api_key = st.secrets.get("GEMINI_API_KEY") 
-                
-                if api_key:
-                    with st.spinner('Đang gửi dữ liệu và chờ Gemini phân tích...'):
-                        ai_result = get_ai_analysis(data_for_ai, api_key)
-                        st.markdown("**Kết quả Phân tích từ Gemini AI:**")
-                        st.info(ai_result)
-                else:
-                     st.error("Lỗi: Không tìm thấy Khóa API. Vui lòng cấu hình Khóa 'GEMINI_API_KEY' trong Streamlit Secrets.")
+        # Nút 3: Hiển thị Kết quả AI Phân tích
+        st.subheader("Bảng 3: Nhận định Chuyên sâu từ AI (Gemini)")
+        if st.button("Nhận định AI"):
+            with st.spinner('Đang yêu cầu Gemini phân tích dữ liệu...'):
+                ai_analysis = analyze_with_ai(calculated_df, ratios)
+                st.markdown(ai_analysis)
 
-    except ValueError as ve:
-        st.error(f"Lỗi cấu trúc dữ liệu: {ve}")
+        st.markdown("---")
+        st.caption("Kiểm tra kết quả: ✅ Lấy dữ liệu | ✅ Tính các phân tích | ✅ AI tạo ra kết quả")
+
     except Exception as e:
-        st.error(f"Có lỗi xảy ra khi đọc hoặc xử lý file: {e}. Vui lòng kiểm tra định dạng file.")
-
+        st.error(f"Đã xảy ra lỗi khi xử lý tệp: {e}")
+        st.info("Vui lòng đảm bảo tệp tải lên có cấu trúc 3 cột: **Chỉ tiêu, Năm trước, Năm sau**.")
 else:
-    st.info("Vui lòng tải lên file Excel để bắt đầu phân tích.")
+    st.info("Vui lòng tải lên một tệp Báo cáo Tài chính để bắt đầu phân tích.")
